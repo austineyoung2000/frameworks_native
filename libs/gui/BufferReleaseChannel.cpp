@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
+#include <android-base/properties.h>
 #include <android-base/result.h>
 #include <android/binder_status.h>
 #include <binder/Parcel.h>
@@ -33,6 +34,11 @@ using android::base::Result;
 namespace android::gui {
 
 namespace {
+
+bool isNx809j() {
+    static const bool isDevice = android::base::GetProperty("ro.product.device", "") == "NX809J";
+    return isDevice;
+}
 
 template <typename T>
 void readAligned(const void*& buffer, size_t& size, T& value) {
@@ -239,12 +245,26 @@ status_t BufferReleaseChannel::ProducerEndpoint::writeReleaseFence(
         memcpy(CMSG_DATA(cmsg), &flattenedFd, sizeof(int));
     }
 
+    // On NX809J a full consumer queue must not block SurfaceFlinger's main thread.
+    // The initial timeout is installed by open(); after that, drop releases until
+    // this consumer drains again rather than spending the timeout on every frame.
+    const bool nx809j = isNx809j();
     ssize_t result;
     do {
-        result = sendmsg(mFd, &msg, 0);
+        result = sendmsg(mFd, &msg, nx809j && mStalled ? MSG_DONTWAIT : 0);
     } while (result == -1 && errno == EINTR);
     if (result == -1) {
-        return -errno;
+        const int error = errno;
+        if (nx809j && (error == EAGAIN || error == EWOULDBLOCK) && !mStalled) {
+            ALOGE("[%s] consumer is not draining release fences; dropping releases until it does",
+                  mName.c_str());
+            mStalled = true;
+        }
+        return -error;
+    }
+    if (nx809j && mStalled) {
+        ALOGW("[%s] consumer is draining release fences again", mName.c_str());
+        mStalled = false;
     }
 
     return OK;
@@ -330,6 +350,18 @@ status_t BufferReleaseChannel::open(std::string name,
         ALOGE("[%s] Failed to set producer socket timeout. errno=%d message='%s'", name.c_str(),
               errno, strerror(errno));
         return -errno;
+    }
+
+    // NX809J only: bound producer send latency if the consumer has stalled.
+    if (isNx809j()) {
+        const timeval sendTimeout{.tv_sec = 0, .tv_usec = 100 * 1000};
+        if (setsockopt(producerFd.get(), SOL_SOCKET, SO_SNDTIMEO, &sendTimeout,
+                       sizeof(timeval)) == -1) {
+            const int error = errno;
+            ALOGE("[%s] Failed to set producer socket send timeout. errno=%d message='%s'",
+                  name.c_str(), error, strerror(error));
+            return -error;
+        }
     }
 
     // Make the consumer read-only

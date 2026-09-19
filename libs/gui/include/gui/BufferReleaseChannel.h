@@ -87,6 +87,8 @@ public:
 
     private:
         std::vector<uint8_t> mFlattenedBuffer;
+        // Used only on NX809J after a release-fence send times out.
+        bool mStalled = false;
     };
 
     /**
